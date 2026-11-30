@@ -1,4 +1,7 @@
 """Oracle database connection wrapper with auto-reconnect."""
+import threading
+from contextlib import contextmanager
+
 import oracledb
 
 from core.config import AppConfig
@@ -12,6 +15,12 @@ class OracleClient(BaseConnection):
     def __init__(self, config: AppConfig):
         super().__init__()
         self._config = config
+        # One shared connection = one DB session: transactions from worker
+        # threads must be serialized. RLock (not Lock) so that re-entering
+        # other locked methods from the SAME thread inside atomic() does not
+        # self-deadlock. Lives on OracleClient only - CrmOracleClient inherits
+        # it via super().__init__(); BaseConnection stays untouched.
+        self._lock = threading.RLock()
 
     def get_connection(self):
         """Return a live connection, re-establishing it if the old one died."""
@@ -47,54 +56,96 @@ class OracleClient(BaseConnection):
 
     def query_one(self, sql: str, params=None):
         """Execute a SELECT and return the first row (or None)."""
-        conn = self.get_connection()
-        cursor = conn.cursor()
-        try:
-            cursor.execute(sql, params or [])
-            return cursor.fetchone()
-        except Exception as e:
-            raise DatabaseQueryError(str(e)) from e
-        finally:
-            cursor.close()
+        with self._lock:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            try:
+                cursor.execute(sql, params or [])
+                return cursor.fetchone()
+            except Exception as e:
+                raise DatabaseQueryError(str(e)) from e
+            finally:
+                cursor.close()
 
     def query_all(self, sql: str, params=None):
         """Execute a SELECT and return all rows."""
-        conn = self.get_connection()
-        cursor = conn.cursor()
-        try:
-            cursor.execute(sql, params or [])
-            return cursor.fetchall()
-        except Exception as e:
-            raise DatabaseQueryError(str(e)) from e
-        finally:
-            cursor.close()
+        with self._lock:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            try:
+                cursor.execute(sql, params or [])
+                return cursor.fetchall()
+            except Exception as e:
+                raise DatabaseQueryError(str(e)) from e
+            finally:
+                cursor.close()
 
     def execute(self, sql: str, params=None) -> int:
         """Execute a DML statement and commit. Returns affected row count."""
-        conn = self.get_connection()
-        cursor = conn.cursor()
-        try:
-            cursor.execute(sql, params or [])
-            rowcount = cursor.rowcount
-            conn.commit()
-            return rowcount
-        except Exception as e:
-            conn.rollback()
-            raise DatabaseQueryError(str(e)) from e
-        finally:
-            cursor.close()
+        with self._lock:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            try:
+                cursor.execute(sql, params or [])
+                rowcount = cursor.rowcount
+                conn.commit()
+                return rowcount
+            except Exception as e:
+                conn.rollback()
+                raise DatabaseQueryError(str(e)) from e
+            finally:
+                cursor.close()
+
+    @contextmanager
+    def atomic(self):
+        """Run a group of statements as one atomic transaction (context manager).
+
+        Usage:
+            with client.atomic() as cur:
+                cur.execute(sql1)
+                cur.execute(sql2)
+        # both statements committed together on success
+
+        Yields a cursor bound to a single connection. On success the
+        transaction is committed once; on any exception the transaction is
+        rolled back and DatabaseQueryError is raised. The cursor is always
+        closed. Does NOT go through execute() (which auto-commits per
+        statement) so the statements share one transaction.
+        """
+        # Whole generator body under the instance-wide RLock: acquire before
+        # get_connection(), release only after the finally closes the cursor.
+        # RLock allows same-thread re-entry (e.g. self.commit() inside the
+        # with-block) without self-deadlock.
+        with self._lock:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            try:
+                yield cursor
+                conn.commit()
+            except Exception as e:
+                conn.rollback()
+                raise DatabaseQueryError(str(e)) from e
+            finally:
+                cursor.close()
 
     def cursor(self):
-        """Escape hatch: raw cursor for advanced flows (callers must close it)."""
+        """Escape hatch: raw cursor for advanced flows (callers must close it).
+
+        ⚠️ 绕开全局锁；调用方自管事务，推荐改用 atomic()
+        (bypasses the instance-wide lock; the caller manages its own
+        transaction).
+        """
         return self.get_connection().cursor()
 
     def commit(self):
-        if self._conn is not None:
-            self._conn.commit()
+        with self._lock:
+            if self._conn is not None:
+                self._conn.commit()
 
     def rollback(self):
-        if self._conn is not None:
-            self._conn.rollback()
+        with self._lock:
+            if self._conn is not None:
+                self._conn.rollback()
 
 
 class CrmOracleClient(OracleClient):

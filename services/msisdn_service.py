@@ -41,17 +41,18 @@ class MsisdnService:
         )
 
     def remove_trailing_zero(self, info: MsisdnInfo):
-        """Rename MSISDN in subs, crm.acc_nbr and cc.acc_nbr (single commit)."""
+        """Rename MSISDN in subs and crm.acc_nbr (single atomic transaction)."""
         old, new = info.msisdn, info.new_msisdn
 
-        self._db.execute(
-            "UPDATE subs SET acc_nbr = :1 WHERE acc_nbr = :2", [new, old])
+        with self._db.atomic() as cur:
+            cur.execute(
+                "UPDATE subs SET acc_nbr = :1 WHERE acc_nbr = :2", [new, old])
 
-        if info.acc_nbr_id:
-            self._db.execute(
-                "UPDATE crm.acc_nbr SET acc_nbr = :1 "
-                "WHERE acc_nbr = :2 AND ACC_NBR_ID = :3",
-                [new, old, info.acc_nbr_id])
-        else:
-            self._db.execute(
-                "UPDATE crm.acc_nbr SET acc_nbr = :1 WHERE acc_nbr = :2", [new, old])
+            if info.acc_nbr_id:
+                cur.execute(
+                    "UPDATE crm.acc_nbr SET acc_nbr = :1 "
+                    "WHERE acc_nbr = :2 AND ACC_NBR_ID = :3",
+                    [new, old, info.acc_nbr_id])
+            else:
+                cur.execute(
+                    "UPDATE crm.acc_nbr SET acc_nbr = :1 WHERE acc_nbr = :2", [new, old])

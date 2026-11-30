@@ -5,6 +5,7 @@ __pycache__/
 .venv/
 venv/
 env/
+.pytest_cache/
 
 # Build artifacts
 build/
@@ -15,6 +16,9 @@ build_log.txt
 # Backups & local junk
 backup/
 console.log*
+
+# Agent scratch area (temporary probes / dumps, not part of the deliverable)
+scratch/
 
 # cptr internal logs
 .cptr/
